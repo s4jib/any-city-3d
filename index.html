@@ -81,6 +81,7 @@ body.driving #panel,body.driving #tools,body.driving footer{display:none}
   </div>
   <div id="matches"></div>
   <div id="examples">
+    <button data-pre="300-feet-road" id="pre300">300 Feet Road, Dhaka ⚡</button>
     <button data-q="Louvre, Paris">Louvre, Paris</button>
     <button data-q="Times Square, New York">Times Square</button>
     <button data-q="Shibuya Crossing, Tokyo">Shibuya</button>
@@ -92,6 +93,7 @@ body.driving #panel,body.driving #tools,body.driving footer{display:none}
 <div id="tools" class="glass" hidden>
   <button id="walk">Walk</button>
   <button id="drive">Drive</button>
+  <button id="bike">Ride bike</button>
   <button id="night" aria-pressed="false">Night</button>
   <button id="traffic" aria-pressed="true">Traffic: on</button>
 </div>
@@ -117,6 +119,7 @@ body.driving #panel,body.driving #tools,body.driving footer{display:none}
 <script type="module">
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 
 const $ = id => document.getElementById(id);
 const rad = Math.PI / 180;
@@ -406,7 +409,8 @@ function dashes(flat, pts, color) {
 
 let world = null; // everything belonging to the loaded place
 
-function buildWorld(city, R, leftHand) {
+function buildWorld(city, ext, leftHand) {
+  const {hx, hz} = ext, R = Math.max(hx, hz), inBox = (x, z, m = 1) => Math.abs(x) < hx * m && Math.abs(z) < hz * m;
   const group = new THREE.Group();
   const col = hex => new THREE.Color(hex);
 
@@ -414,7 +418,7 @@ function buildWorld(city, R, leftHand) {
   // first without depth testing, in buffer order, so nothing flickers at a distance.
   const fp = [], fc = [];
   const flat = {tri(a, b, c, k) { if ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) > 0) [b, c] = [c, b]; fp.push(a[0], 0, a[1], b[0], 0, b[1], c[0], 0, c[1]); for (let i = 0; i < 3; i++) fc.push(k.r, k.g, k.b); }};
-  disc(flat, [0, 0], R * 6, col(COL.ground));
+  disc(flat, [0, 0], R * 2 + 4000, col(COL.ground));
   const order = {grass: 0, park: 1, wood: 2, sand: 3, pitch: 4, water: 5};
   city.areas.sort((a, b) => order[a.kind] - order[b.kind]);
   for (const a of city.areas) {
@@ -497,7 +501,7 @@ function buildWorld(city, R, leftHand) {
     const want = Math.min(350, Math.abs(signedArea(a.outer)) / (a.kind === 'wood' ? 110 : 420));
     for (let i = 0, tries = 0; i < want && tries < want * 6 && trees.length < 7000; tries++) {
       const x = minx + rand() * (maxx - minx), z = minz + rand() * (maxz - minz);
-      if (Math.hypot(x, z) < R * 1.1 && inRing(x, z, a.outer) && !a.holes.some(h => inRing(x, z, h)) && !hitBuilding(x, z)) { trees.push([x, z]); i++; }
+      if (inBox(x, z, 1.1) && inRing(x, z, a.outer) && !a.holes.some(h => inRing(x, z, h)) && !hitBuilding(x, z)) { trees.push([x, z]); i++; }
     }
   }
   if (trees.length) {
@@ -546,38 +550,65 @@ function buildWorld(city, R, leftHand) {
       if (r.oneway <= 0) link(r.nodes[i + 1], r.nodes[i], r);
     }
   }
-  const starts = [...adj.keys()].filter(k => Math.hypot(...city.nodes.get(k)) < R);
+  const starts = [...adj.keys()].filter(k => inBox(...city.nodes.get(k)));
+  const startGrid = new Map(), ng = 250;
+  for (const k of starts) { const q = city.nodes.get(k), key = Math.floor(q[0] / ng) + ',' + Math.floor(q[1] / ng); (startGrid.get(key) || startGrid.set(key, []).get(key)).push(k); }
   const roadLen = segs.reduce((s, e) => s + Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]), 0);
-  const count = starts.length ? Math.min(90, Math.round(roadLen / 110)) : 0;
+  const count = starts.length ? Math.min(R > 1500 ? 240 : 90, Math.round(roadLen / 110)) : 0;
   const agents = [], side = leftHand ? -1 : 1;
-  const place = ag => {
-    const a = starts[Math.floor(rand() * starts.length)], e = adj.get(a)[Math.floor(rand() * adj.get(a).length)];
+  // New traffic appears around the player, but not right on top of them, so long roads stay busy.
+  const place = (ag, near) => {
+    let a = starts[Math.floor(rand() * starts.length)];
+    if (near) for (let t = 0; t < 12; t++) {
+      const list = startGrid.get((Math.floor(near.x / ng) + Math.floor(rand() * 5) - 2) + ',' + (Math.floor(near.z / ng) + Math.floor(rand() * 5) - 2));
+      if (!list) continue;
+      const k = list[Math.floor(rand() * list.length)], q = city.nodes.get(k);
+      if (Math.hypot(q[0] - near.x, q[1] - near.z) > 130) { a = k; break; }
+    }
+    const e = adj.get(a)[Math.floor(rand() * adj.get(a).length)];
     Object.assign(ag, {a, b: e.to, r: e.r, d: 0, v: e.r.speed * 0.6, fresh: true});
   };
   const carCols = [0xd8d8d8, 0x23272c, 0x8d99a6, 0xb3261e, 0x2b5d9b, 0xe8e2d0, 0x4a5d4c, 0xd9a43b];
-  let bodies = null, cabins = null, lamps = null;
+  const nBikes = Math.floor(count / 4), nCars = count - nBikes; // every fourth vehicle is a motorbike
+  let bodies = null, cabins = null, lamps = null, frames = null, riders = null;
   if (count) {
-    bodies = new THREE.InstancedMesh(new THREE.BoxGeometry(1.8, 0.7, 4.2).translate(0, 0.65, 0), new THREE.MeshStandardMaterial({roughness: 0.5, metalness: 0.3}), count);
-    cabins = new THREE.InstancedMesh(new THREE.BoxGeometry(1.6, 0.55, 2.1).translate(0, 1.27, 0.25), new THREE.MeshStandardMaterial({color: 0x1b242c, roughness: 0.2}), count);
+    bodies = new THREE.InstancedMesh(new THREE.BoxGeometry(1.8, 0.7, 4.2).translate(0, 0.65, 0), new THREE.MeshStandardMaterial({roughness: 0.5, metalness: 0.3}), nCars);
+    cabins = new THREE.InstancedMesh(new THREE.BoxGeometry(1.6, 0.55, 2.1).translate(0, 1.27, 0.25), new THREE.MeshStandardMaterial({color: 0x1b242c, roughness: 0.2}), nCars);
     const lg = new THREE.BoxGeometry(1.5, 0.16, 0.08).translate(0, 0.75, -2.12);
-    lamps = new THREE.InstancedMesh(lg, new THREE.MeshBasicMaterial({color: 0xfff3c4}), count);
-    const c = new THREE.Color();
-    for (let i = 0; i < count; i++) { const ag = {x: 0, z: 0, h: 0}; place(ag); agents.push(ag); bodies.setColorAt(i, c.setHex(carCols[Math.floor(rand() * carCols.length)])); }
+    lamps = new THREE.InstancedMesh(lg, new THREE.MeshBasicMaterial({color: 0xfff3c4}), nCars);
+    if (nBikes) {
+      const wheel = z => new THREE.CylinderGeometry(0.31, 0.31, 0.12, 12).rotateZ(Math.PI / 2).translate(0, 0.31, z);
+      const box = (w, h, d, x, y, z) => new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+      frames = new THREE.InstancedMesh(mergeGeometries([wheel(-0.7), wheel(0.7), box(0.22, 0.42, 1.25, 0, 0.66, 0), box(0.58, 0.05, 0.05, 0, 1.05, -0.5), box(0.07, 0.5, 0.07, 0, 0.8, -0.56)]),
+        new THREE.MeshStandardMaterial({color: 0x1a1d21, roughness: 0.5, metalness: 0.4}), nBikes);
+      riders = new THREE.InstancedMesh(mergeGeometries([box(0.42, 0.6, 0.26, 0, 1.3, 0.12), box(0.27, 0.27, 0.27, 0, 1.76, 0.02), box(0.48, 0.1, 0.5, 0, 1.36, -0.24), box(0.5, 0.2, 0.55, 0, 0.9, 0.12)]),
+        new THREE.MeshLambertMaterial(), nBikes);
+      frames.castShadow = riders.castShadow = true;
+    }
+    const c = new THREE.Color(), origin = {x: ext.start[0], z: ext.start[1]};
+    let bi = 0, ci = 0;
+    for (let i = 0; i < count; i++) {
+      const bike = nBikes > 0 && i % 4 === 3 && bi < nBikes, ag = {x: 0, z: 0, h: 0, bike, slot: bike ? bi++ : ci++};
+      place(ag, origin); agents.push(ag);
+      if (bike) riders.setColorAt(ag.slot, c.setHSL(rand(), 0.5, 0.35 + rand() * 0.3)); else bodies.setColorAt(ag.slot, c.setHex(carCols[Math.floor(rand() * carCols.length)]));
+    }
     bodies.castShadow = true;
-    for (const m of [bodies, cabins, lamps]) { m.frustumCulled = false; group.add(m); }
+    for (const m of [bodies, cabins, lamps, frames, riders]) if (m) { m.frustumCulled = false; group.add(m); }
   }
   const mat4 = new THREE.Matrix4(), quat = new THREE.Quaternion(), pos = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
-  function stepTraffic(dt, player) {
+  function stepTraffic(dt, player, focus) {
     if (!count) return;
     for (const ag of agents) {
+      if (focus && rand() < 0.02 && Math.hypot(ag.x - focus.x, ag.z - focus.z) > 800) place(ag, focus);
       const A = city.nodes.get(ag.a), B = city.nodes.get(ag.b);
       const dx = B[0] - A[0], dz = B[1] - A[1], len = Math.hypot(dx, dz) || 0.01, fx = dx / len, fz = dz / len;
-      let target = ag.r.speed;
-      for (const o of agents) if (o !== ag && o.a === ag.a && o.b === ag.b && o.d > ag.d && o.d - ag.d < 9) target = Math.min(target, o.v * 0.7);
+      let target = ag.r.speed * (ag.bike ? 1.15 : 1);
+      for (const o of agents) if (o !== ag && o.bike === ag.bike && o.a === ag.a && o.b === ag.b && o.d > ag.d && o.d - ag.d < 9) target = Math.min(target, o.v * 0.7);
       if (player) { const px = player.x - ag.x, pz = player.z - ag.z, ahead = px * fx + pz * fz; if (ahead > 0 && ahead < 9 && Math.abs(px * -fz + pz * fx) < 2.2) target = 0; }
       ag.v += Math.max(-9 * dt, Math.min(3 * dt, target - ag.v));
       ag.d += ag.v * dt;
-      const off = ag.r.oneway ? 0 : Math.min(ag.r.w / 4, 1.8) * side;
+      // Bikes keep to the kerb and filter past queues of cars.
+      const off = ag.bike ? side * Math.max(0, ag.r.w / 2 - 0.9) : ag.r.oneway ? 0 : Math.min(ag.r.w / 4, 1.8) * side;
       const t = Math.min(1, ag.d / len), tx = A[0] + dx * t - fz * off, tz = A[1] + dz * t + fx * off, th = Math.atan2(fx, -fz);
       if (ag.fresh) { ag.x = tx; ag.z = tz; ag.h = th; ag.fresh = false; }
       const k = 1 - Math.exp(-dt * 6);
@@ -585,33 +616,41 @@ function buildWorld(city, R, leftHand) {
       ag.h += Math.atan2(Math.sin(th - ag.h), Math.cos(th - ag.h)) * k;
       if (ag.d >= len) {
         const next = (adj.get(ag.b) || []).filter(e => e.to !== ag.a);
-        if (!next.length || Math.hypot(B[0], B[1]) > R * 1.05) place(ag);
+        if (!next.length || !inBox(B[0], B[1], 1.05)) place(ag, focus);
         else { const same = next.filter(e => e.r === ag.r), e = same.length && rand() < 0.7 ? same[0] : next[Math.floor(rand() * next.length)]; ag.d -= len; ag.a = ag.b; ag.b = e.to; ag.r = e.r; }
       }
     }
-    agents.forEach((ag, i) => {
+    for (const ag of agents) {
       mat4.compose(pos.set(ag.x, 0, ag.z), quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, -ag.h), one);
-      bodies.setMatrixAt(i, mat4); cabins.setMatrixAt(i, mat4); lamps.setMatrixAt(i, mat4);
-    });
-    bodies.instanceMatrix.needsUpdate = cabins.instanceMatrix.needsUpdate = lamps.instanceMatrix.needsUpdate = true;
+      if (ag.bike) { frames.setMatrixAt(ag.slot, mat4); riders.setMatrixAt(ag.slot, mat4); }
+      else { bodies.setMatrixAt(ag.slot, mat4); cabins.setMatrixAt(ag.slot, mat4); lamps.setMatrixAt(ag.slot, mat4); }
+    }
+    for (const m of [bodies, cabins, lamps, frames, riders]) if (m) m.instanceMatrix.needsUpdate = true;
   }
-  function showTraffic(on) { for (const m of [bodies, cabins, lamps]) if (m) m.visible = on; }
+  function showTraffic(on) { for (const m of [bodies, cabins, lamps, frames, riders]) if (m) m.visible = on; }
 
-  // Minimap: the whole place painted once, sampled while driving.
-  const E = R * 1.3, size = 1400, s = size / (2 * E), map = document.createElement('canvas');
-  map.width = map.height = size;
-  const g = map.getContext('2d'), X = x => (x + E) * s, Z = z => (z + E) * s;
-  g.fillStyle = '#20303c'; g.fillRect(0, 0, size, size);
-  const poly = (r, fill) => { g.beginPath(); r.forEach((p, i) => i ? g.lineTo(X(p[0]), Z(p[1])) : g.moveTo(X(p[0]), Z(p[1]))); g.closePath(); g.fillStyle = fill; g.fill(); };
-  for (const a of city.areas) poly(a.outer, a.kind === 'water' ? '#3f7392' : a.kind === 'sand' ? '#6d6a4e' : '#2f5540');
-  for (const b of city.buildings) poly(b.outer, '#3d4d5a');
-  g.lineCap = g.lineJoin = 'round';
-  const line = (pts, w, stroke) => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(X(p[0]), Z(p[1])) : g.moveTo(X(p[0]), Z(p[1]))); g.lineWidth = w; g.strokeStyle = stroke; g.stroke(); };
-  for (const w of city.waterLines) line(w.pts, Math.max(1.5, w.w * s), '#3f7392');
-  for (const r of bySize) line(r.pts, Math.max(1.6, r.w * s), r.w >= 9 ? '#f3d98a' : '#e9eef2');
+  // Minimap: drawn live from the buildings and roads around the player, so any map size works.
+  function drawMini(g, px, pz, reach) {
+    const seen = new Set();
+    g.fillStyle = '#3d4d5a';
+    for (let i = Math.floor((px - reach) / cell); i <= Math.floor((px + reach) / cell); i++) for (let j = Math.floor((pz - reach) / cell); j <= Math.floor((pz + reach) / cell); j++) {
+      for (const k of grid.get(i + ',' + j) || []) {
+        if (seen.has(k)) continue; seen.add(k);
+        g.beginPath(); solid[k].ring.forEach((q, n) => n ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.fill();
+      }
+    }
+    g.lineCap = 'round';
+    for (const wide of [false, true]) for (let i = Math.floor((px - reach) / sc); i <= Math.floor((px + reach) / sc); i++) for (let j = Math.floor((pz - reach) / sc); j <= Math.floor((pz + reach) / sc); j++) {
+      for (const s of segGrid.get(i + ',' + j) || []) {
+        if ((s.r.w >= 9) !== wide) continue;
+        g.beginPath(); g.moveTo(s.a[0], s.a[1]); g.lineTo(s.b[0], s.b[1]);
+        g.lineWidth = Math.max(s.r.w, reach / 40); g.strokeStyle = wide ? '#f3d98a' : '#e9eef2'; g.stroke();
+      }
+    }
+  }
 
   scene.add(group);
-  return {group, R, city, hitBuilding, nearestRoad, stepTraffic, showTraffic, map, mapScale: s, mapExtent: E,
+  return {group, R, hx, hz, start: ext.start, city, hitBuilding, nearestRoad, stepTraffic, showTraffic, drawMini,
     stats: {buildings: city.buildings.length, km: roadLen / 1000, trees: trees.length, cars: count}};
 }
 
@@ -624,7 +663,8 @@ function disposeWorld() {
 
 /* ------------------------------------------------------------- player car */
 
-const car = {x: 0, z: 0, h: 0, vx: 0, vz: 0, steer: 0, speed: 0, mesh: null, wheels: []};
+// `car` is whichever vehicle the player is using: the car or the motorbike.
+let car = {kind: 'car', x: 0, z: 0, h: 0, vx: 0, vz: 0, steer: 0, speed: 0, lean: 0, mesh: null, wheels: [], half: 2.1, wide: 0.85, accel: 11, top: 58, base: 2.7, turn: 0.56, turnFade: 15, camDist: 8.5, camH: 3.5, wheelR: 0.36};
 {
   const g = new THREE.Group(), paint = new THREE.MeshStandardMaterial({color: 0xd32f2f, roughness: 0.35, metalness: 0.5});
   const dark = new THREE.MeshStandardMaterial({color: 0x12171c, roughness: 0.25, metalness: 0.4});
@@ -642,7 +682,36 @@ const car = {x: 0, z: 0, h: 0, vx: 0, vz: 0, steer: 0, speed: 0, mesh: null, whe
   beam.position.set(0, 1.1, -1.8); beam.target.position.set(0, 0, -30);
   g.add(beam, beam.target);
   car.beam = beam; car.mesh = g; g.visible = false; scene.add(g);
+  car.front = [car.wheels[0], car.wheels[1]];
 }
+const carV = car;
+const bikeV = {kind: 'bike', x: 0, z: 0, h: 0, vx: 0, vz: 0, steer: 0, speed: 0, lean: 0, mesh: null, wheels: [], half: 1.0, wide: 0.3, accel: 15, top: 52, base: 1.45, turn: 0.4, turnFade: 6, camDist: 6.2, camH: 2.7, wheelR: 0.32};
+{
+  const g = new THREE.Group(); g.rotation.order = 'YXZ'; // yaw first, then lean
+  const paint = new THREE.MeshStandardMaterial({color: 0x1f6fd0, roughness: 0.35, metalness: 0.5}), dark = new THREE.MeshStandardMaterial({color: 0x14181c, roughness: 0.45, metalness: 0.4});
+  const add = (geo, mat, x, y, z, to = g) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; to.add(m); return m; };
+  const wg = new THREE.CylinderGeometry(0.32, 0.32, 0.13, 16).rotateZ(Math.PI / 2);
+  bikeV.wheels.push(add(wg, dark, 0, 0.32, -0.72), add(wg, dark, 0, 0.32, 0.72));
+  bikeV.front = [bikeV.wheels[0]];
+  add(new THREE.BoxGeometry(0.26, 0.3, 0.7), paint, 0, 0.82, -0.15);
+  add(new THREE.BoxGeometry(0.26, 0.1, 0.7), dark, 0, 0.88, 0.5);
+  add(new THREE.BoxGeometry(0.2, 0.32, 0.55), dark, 0, 0.52, 0);
+  add(new THREE.BoxGeometry(0.07, 0.62, 0.07).rotateX(-0.4), dark, 0, 0.7, -0.6);
+  add(new THREE.BoxGeometry(0.62, 0.05, 0.05), dark, 0, 1.06, -0.48);
+  add(new THREE.BoxGeometry(0.16, 0.14, 0.06), new THREE.MeshBasicMaterial({color: 0xfff6d5}), 0, 0.94, -0.76).castShadow = false;
+  add(new THREE.BoxGeometry(0.14, 0.08, 0.05), new THREE.MeshBasicMaterial({color: 0xff2b2b}), 0, 0.86, 0.88).castShadow = false;
+  const rider = new THREE.Group(), shirt = new THREE.MeshLambertMaterial({color: 0x19b5d8}), pants = new THREE.MeshLambertMaterial({color: 0x1d2733});
+  add(new THREE.BoxGeometry(0.44, 0.6, 0.26).rotateX(-0.3), shirt, 0, 1.3, 0.22, rider);
+  add(new THREE.BoxGeometry(0.29, 0.29, 0.29), dark, 0, 1.74, 0.08, rider);
+  add(new THREE.BoxGeometry(0.5, 0.1, 0.55), shirt, 0, 1.34, -0.2, rider);
+  add(new THREE.BoxGeometry(0.5, 0.2, 0.55), pants, 0, 0.92, 0.22, rider);
+  rider.visible = false; g.add(rider); bikeV.rider = rider;
+  const beam = new THREE.SpotLight(0xfff1c9, 0, 80, 0.45, 0.6, 1.2);
+  beam.position.set(0, 1.0, -0.8); beam.target.position.set(0, 0, -28);
+  g.add(beam, beam.target);
+  bikeV.beam = beam; bikeV.mesh = g; g.visible = false; scene.add(g);
+}
+const vehicles = [carV, bikeV];
 
 const keys = {up: 0, down: 0, left: 0, right: 0, hand: 0};
 let mode = 'orbit', trafficOn = true, chaseYaw = 0; // mode: orbit, walk or drive
@@ -650,10 +719,21 @@ let mode = 'orbit', trafficOn = true, chaseYaw = 0; // mode: orbit, walk or driv
 function resetCar(nearX = car.x, nearZ = car.z) {
   const r = world.nearestRoad(nearX, nearZ, true);
   if (!r) return false;
-  Object.assign(car, {x: r.x, z: r.z, h: r.h, vx: 0, vz: 0, steer: 0, speed: 0, placed: true});
+  Object.assign(car, {x: r.x, z: r.z, h: r.h, vx: 0, vz: 0, steer: 0, speed: 0, lean: 0, placed: true});
   chaseYaw = car.h;
-  car.mesh.position.set(car.x, 0, car.z); car.mesh.rotation.y = -car.h; car.mesh.visible = true;
+  car.mesh.position.set(car.x, 0, car.z); car.mesh.rotation.set(0, -car.h, 0); car.mesh.visible = true;
   return true;
+}
+function placeVehicles() { // the car on the nearest road to the start, the bike parked just behind it
+  const using = car;
+  car = carV;
+  const ok = resetCar(world.start[0], world.start[1]);
+  if (ok) {
+    Object.assign(bikeV, {x: carV.x - Math.sin(carV.h) * 5.5, z: carV.z + Math.cos(carV.h) * 5.5, h: carV.h, vx: 0, vz: 0, steer: 0, speed: 0, lean: 0, placed: true});
+    bikeV.mesh.position.set(bikeV.x, 0, bikeV.z); bikeV.mesh.rotation.set(0, -bikeV.h, 0); bikeV.mesh.visible = true;
+  }
+  car = using;
+  return ok;
 }
 
 function stepCar(dt) {
@@ -661,7 +741,7 @@ function stepCar(dt) {
   let fx = Math.sin(car.h), fz = -Math.cos(car.h);
   let vf = car.vx * fx + car.vz * fz, vl = car.vx * -fz + car.vz * fx;
   let a = 0;
-  if (keys.up) a += vf >= -0.5 ? 11 * Math.max(0, 1 - Math.max(0, vf) / 58) : 16;
+  if (keys.up) a += vf >= -0.5 ? car.accel * Math.max(0, 1 - Math.max(0, vf) / car.top) : 16;
   if (keys.down) a -= vf > 1 ? 19 : 5 * Math.max(0, 1 + vf / 11);
   const resist = 0.35 + 0.0009 * vf * vf + (on ? 0 : 2.4 + 0.07 * Math.abs(vf)) + (keys.hand ? 8 : 0);
   const before = vf;
@@ -670,28 +750,29 @@ function stepCar(dt) {
   vf = Math.abs(vf) <= drag && !keys.up && !keys.down ? 0 : vf - Math.sign(vf) * drag;
   if (before * vf < 0 && !keys.up && !keys.down) vf = 0;
   vl *= Math.exp(-(keys.hand ? 1.3 : on ? 9 : 5) * dt);
-  const want = (keys.right - keys.left) * 0.56 / (1 + Math.abs(vf) / 15);
+  const want = (keys.right - keys.left) * car.turn / (1 + Math.abs(vf) / car.turnFade);
   car.steer += (want - car.steer) * Math.min(1, dt * 7);
   const oldH = car.h, oldX = car.x, oldZ = car.z;
-  car.h += vf / 2.7 * Math.tan(car.steer) * dt * (keys.hand ? 1.35 : 1);
+  car.h += vf / car.base * Math.tan(car.steer) * dt * (keys.hand ? 1.35 : 1);
   car.vx = fx * vf - fz * vl; car.vz = fz * vf + fx * vl;
   car.x += car.vx * dt; car.z += car.vz * dt;
   fx = Math.sin(car.h); fz = -Math.cos(car.h);
-  let hit = Math.hypot(car.x, car.z) > world.R * 1.2;
-  for (const [l, w] of [[2.1, 0.85], [2.1, -0.85], [-2.1, 0.85], [-2.1, -0.85], [0, 0]])
+  let hit = Math.abs(car.x) > world.hx + 60 || Math.abs(car.z) > world.hz + 60;
+  for (const [l, w] of [[car.half, car.wide], [car.half, -car.wide], [-car.half, car.wide], [-car.half, -car.wide], [0, 0]])
     if (world.hitBuilding(car.x + fx * l - fz * w, car.z + fz * l + fx * w)) hit = true;
   if (hit) { car.x = oldX; car.z = oldZ; car.h = oldH; car.vx *= -0.3; car.vz *= -0.3; }
   car.speed = vf; car.road = on ? road.r : null;
-  for (const w of car.wheels) w.rotation.x -= vf * dt / 0.36;
-  car.wheels[0].rotation.y = car.wheels[1].rotation.y = -car.steer;
+  for (const w of car.wheels) w.rotation.x -= vf * dt / car.wheelR;
+  for (const w of car.front) w.rotation.y = -car.steer;
+  if (car.kind === 'bike') car.lean += (Math.max(-0.55, Math.min(0.55, car.steer * Math.min(1, Math.abs(vf) / 9) * 4.5)) - car.lean) * Math.min(1, dt * 8);
 }
 
 function placeCar(dt) {
   car.mesh.position.set(car.x, 0, car.z);
-  car.mesh.rotation.y = -car.h;
+  car.mesh.rotation.y = -car.h; car.mesh.rotation.z = -car.lean;
   chaseYaw += Math.atan2(Math.sin(car.h - chaseYaw), Math.cos(car.h - chaseYaw)) * (1 - Math.exp(-dt * 4.5));
-  const bx = Math.sin(chaseYaw), bz = -Math.cos(chaseYaw), dist = 8.5 + Math.abs(car.speed) * 0.05;
-  camera.position.set(car.x - bx * dist, 3.5, car.z - bz * dist);
+  const bx = Math.sin(chaseYaw), bz = -Math.cos(chaseYaw), dist = car.camDist + Math.abs(car.speed) * 0.05;
+  camera.position.set(car.x - bx * dist, car.camH, car.z - bz * dist);
   camera.lookAt(car.x + bx * 5, 1.3, car.z + bz * 5);
   const fov = 55 + Math.min(18, Math.abs(car.speed) * 0.3);
   if (Math.abs(camera.fov - fov) > 0.05) { camera.fov = fov; camera.updateProjectionMatrix(); }
@@ -714,7 +795,9 @@ function makePeople(w) {
       return [p[0] - (b[1] - a[1]) / l * (r.w / 2 - 0.5) * side, p[1] + (b[0] - a[0]) / l * (r.w / 2 - 0.5) * side];
     }));
   }
-  const usable = lines.filter(l => Math.abs(l[0][0]) < w.R && Math.abs(l[0][1]) < w.R);
+  const usable = lines.filter(l => Math.abs(l[0][0]) < w.hx && Math.abs(l[0][1]) < w.hz);
+  const lineGrid = new Map(), lc = 150;
+  usable.forEach((l, li) => l.forEach((q, qi) => { const key = Math.floor(q[0] / lc) + ',' + Math.floor(q[1] / lc); (lineGrid.get(key) || lineGrid.set(key, []).get(key)).push([li, qi]); }));
   const n = usable.length ? Math.min(70, 14 + Math.round(w.stats.km * 1.3)) : 0, total = n + 1;
   const mat = () => new THREE.MeshLambertMaterial();
   const P = {
@@ -729,14 +812,21 @@ function makePeople(w) {
     P.head.setColorAt(i, c.set(skin)); P.legs.setColorAt(2 * i, c.set(pants)); P.legs.setColorAt(2 * i + 1, c);
   };
   dress(0, 0x19b5d8, 0x1d2733, SKIN[1]);
-  const spawn = p => {
-    p.line = usable[Math.floor(rand() * usable.length)]; p.li = Math.floor(rand() * p.line.length); p.dir = rand() < 0.5 ? 1 : -1;
+  const spawn = (p, near) => { // somewhere around `near`, out of arm's reach
+    let li = Math.floor(rand() * usable.length), qi = -1;
+    if (near) for (let t = 0; t < 12; t++) {
+      const list = lineGrid.get((Math.floor(near.x / lc) + Math.floor(rand() * 5) - 2) + ',' + (Math.floor(near.z / lc) + Math.floor(rand() * 5) - 2));
+      if (!list) continue;
+      const e = list[Math.floor(rand() * list.length)], q = usable[e[0]][e[1]];
+      if (Math.hypot(q[0] - near.x, q[1] - near.z) > 45) { li = e[0]; qi = e[1]; break; }
+    }
+    p.line = usable[li]; p.li = qi < 0 ? Math.floor(rand() * p.line.length) : qi; p.dir = rand() < 0.5 ? 1 : -1;
     Object.assign(p, {x: p.line[p.li][0], z: p.line[p.li][1], y: 0, hp: p.brawler ? 90 : 60, state: 'walk', down: 0, t: 0, atk: 0, cool: 0, pending: 0, guard: 0, kx: 0, kz: 0, hitT: 0, spd: 0});
   };
   for (let i = 1; i < total; i++) {
     const brawler = i % 5 === 0; // one in five is looking for a fight
     const p = {brawler, h: rand() * 6, phase: rand() * 6, atkDur: 0.4, atkKind: 'punch', pace: 1.1 + rand() * 0.5, shirt: brawler ? 0x9c1f1f : new THREE.Color().setHSL(rand(), 0.35, 0.3 + rand() * 0.4).getHex()};
-    spawn(p); list.push(p);
+    spawn(p, {x: w.start[0], z: w.start[1]}); list.push(p);
     dress(i, p.shirt, [0x23272e, 0x3a4250, 0x4b3f35, 0x1c2a44][Math.floor(rand() * 4)], SKIN[Math.floor(rand() * SKIN.length)]);
   }
   for (const m of Object.values(P)) { m.castShadow = true; m.frustumCulled = false; w.group.add(m); }
@@ -811,23 +901,25 @@ function stepMe(dt) {
     if (me.atk <= 0) turn(me, Math.atan2(mx, -mz), Math.min(1, dt * 12));
     me.spd = v; me.phase += dt * v * 2.2;
   } else me.spd = 0;
-  const lim = world.R * 1.2; me.x = Math.max(-lim, Math.min(lim, me.x)); me.z = Math.max(-lim, Math.min(lim, me.z));
+  me.x = Math.max(-world.hx - 60, Math.min(world.hx + 60, me.x)); me.z = Math.max(-world.hz - 60, Math.min(world.hz + 60, me.z));
   if (keys.hand && me.y === 0) me.vy = 5.4;
   if (me.y > 0 || me.vy > 0) { me.y += me.vy * dt; me.vy -= 15 * dt; if (me.y <= 0) { me.y = 0; me.vy = 0; } }
 }
 
 function stepPeople(dt) {
   const {P, list, spawn, rand, c} = people, onFoot = mode === 'walk' && me.state !== 'down';
+  const focus = mode === 'drive' ? car : mode === 'walk' ? me : null;
   let recolor = false;
   for (let i = 1; i < list.length; i++) {
     const p = list[i];
     if (p.hitT > 0) { const was = p.hitT; p.hitT -= dt; P.torso.setColorAt(i, c.set(p.hitT > 0 ? 0xffffff : p.shirt)); recolor = recolor || was > 0; }
-    if (p.state === 'down') { p.down = Math.min(1, p.down + dt * 4); p.spd = 0; p.guard = 0; if ((p.t -= dt) <= 0) spawn(p); pose(P, i, p); continue; }
+    if (p.state === 'down') { p.down = Math.min(1, p.down + dt * 4); p.spd = 0; p.guard = 0; if ((p.t -= dt) <= 0) spawn(p, focus); pose(P, i, p); continue; }
     p.down = Math.max(0, p.down - dt * 3); p.atk = Math.max(0, p.atk - dt);
     if (Math.abs(p.kx) + Math.abs(p.kz) > 0.1) { slide(p, p.x + p.kx * dt, p.z + p.kz * dt); const k = Math.exp(-dt * 8); p.kx *= k; p.kz *= k; }
     const dx = me.x - p.x, dz = me.z - p.z, d = Math.hypot(dx, dz) || 0.01;
     if (mode === 'drive' && Math.abs(car.speed) > 3 && Math.hypot(car.x - p.x, car.z - p.z) < 1.8) { p.state = 'down'; p.t = 10; p.hp = 0; me.kos++; continue; }
     if (p.state === 'walk') {
+      if (focus && rand() < 0.02 && Math.hypot(focus.x - p.x, focus.z - p.z) > 300) spawn(p, focus);
       if (p.brawler && onFoot && d < 9) { p.state = 'fight'; p.cool = 0.8; }
       const t = p.line[p.li], tx = t[0] - p.x, tz = t[1] - p.z, tl = Math.hypot(tx, tz);
       if (tl < 0.4) { p.li += p.dir; if (p.li < 0 || p.li >= p.line.length) { p.dir = -p.dir; p.li += 2 * p.dir; p.li = Math.max(0, Math.min(p.line.length - 1, p.li)); } }
@@ -874,16 +966,16 @@ function drawHud() {
     const r = world.nearestRoad(me.x, me.z);
     $('street').textContent = r && r.d < r.r.w / 2 + 6 ? r.r.name : '';
     $('hp').style.width = Math.max(0, me.hp) + '%'; $('kos').textContent = 'KOs ' + me.kos;
-    if (me.state !== 'down') $('prompt').textContent = car.placed && Math.hypot(car.x - me.x, car.z - me.z) < 4.5 ? 'F to drive' : '';
+    if (me.state !== 'down') { const v = nearVehicle(); $('prompt').textContent = v ? (v.kind === 'bike' ? 'F to ride' : 'F to drive') : ''; }
   }
-  const S = 340, zoom = S / ((drive ? 260 : 140) * world.mapScale);
+  const S = 340, span = drive ? 260 : 140, zoom = S / span; // metres shown across the dial
   mini.save();
   mini.clearRect(0, 0, S, S);
   mini.beginPath(); mini.arc(S / 2, S / 2, S / 2, 0, 7); mini.clip();
   mini.fillStyle = '#20303c'; mini.fillRect(0, 0, S, S);
-  mini.translate(S / 2, S / 2); mini.rotate(-heading); mini.scale(zoom, zoom);
-  mini.drawImage(world.map, -(px + world.mapExtent) * world.mapScale, -(pz + world.mapExtent) * world.mapScale);
-  if (!drive && people) for (const p of people.list) if (p.brawler && p.state !== 'down') { mini.fillStyle = '#ff5b5b'; mini.beginPath(); mini.arc((p.x - px) * world.mapScale, (p.z - pz) * world.mapScale, 2.2 / zoom * 2, 0, 7); mini.fill(); }
+  mini.translate(S / 2, S / 2); mini.rotate(-heading); mini.scale(zoom, zoom); mini.translate(-px, -pz);
+  world.drawMini(mini, px, pz, span * 0.75);
+  if (!drive && people) for (const p of people.list) if (p.brawler && p.state !== 'down') { mini.fillStyle = '#ff5b5b'; mini.beginPath(); mini.arc(p.x, p.z, 2.4, 0, 7); mini.fill(); }
   mini.restore();
   mini.fillStyle = drive ? '#ff4d4d' : '#19b5d8'; mini.strokeStyle = '#fff'; mini.lineWidth = 3;
   mini.beginPath(); mini.moveTo(S / 2, S / 2 - 16); mini.lineTo(S / 2 + 11, S / 2 + 12); mini.lineTo(S / 2 - 11, S / 2 + 12); mini.closePath(); mini.stroke(); mini.fill();
@@ -898,7 +990,7 @@ const HINTS = {
 let saved = null;
 function setMode(next) {
   if (next === mode || !world) return;
-  if (next !== 'orbit' && !car.placed) resetCar(0, 0);
+  if (next !== 'orbit' && !carV.placed) placeVehicles();
   if (next === 'drive' && !car.placed) return;
   if (mode === 'orbit') { saved = {p: camera.position.clone(), t: controls.target.clone()}; controls.autoRotate = false; }
   if (next === 'walk') {
@@ -906,7 +998,7 @@ function setMode(next) {
       const cx = Math.cos(car.h), cz = Math.sin(car.h);
       for (const side of [-1.9, 1.9, 0]) { me.x = car.x + cx * side; me.z = car.z + cz * side; if (!blocked(me.x, me.z)) break; }
       car.vx = car.vz = car.speed = 0; me.h = walkYaw = car.h;
-    } else { me.x = me.z = 0; }
+    } else { me.x = world.start[0]; me.z = world.start[1]; }
     me.y = me.vy = 0;
   }
   if (next === 'drive') chaseYaw = car.h;
@@ -921,9 +1013,14 @@ function setMode(next) {
   $('prompt').textContent = '';
   controls.enabled = mode === 'orbit';
 }
+function nearVehicle() {
+  let best = null, bd = 4.5;
+  for (const v of vehicles) if (v.placed) { const d = Math.hypot(v.x - me.x, v.z - me.z); if (d < bd) { bd = d; best = v; } }
+  return best;
+}
 function useCar() {
   if (mode === 'drive' && Math.abs(car.speed) < 3) setMode('walk');
-  else if (mode === 'walk' && me.state !== 'down' && car.placed && Math.hypot(car.x - me.x, car.z - me.z) < 4.5) setMode('drive');
+  else if (mode === 'walk' && me.state !== 'down') { const v = nearVehicle(); if (v) { car = v; setMode('drive'); } }
 }
 
 /* --------------------------------------------------------------------- UI */
@@ -939,34 +1036,48 @@ function status(text, kind) {
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 let loadId = 0;
 
+// Maps shipped with the page: they open at once, with no map server involved.
+const PRELOADED = {'300-feet-road': {file: 'maps/300-feet-road.json', label: '300 Feet Road, Dhaka'}};
+
 async function loadPlace(p, R) {
   const id = ++loadId;
   setMode('orbit');
   $('go').disabled = true;
   try {
-    status('Downloading map data…', 'busy');
-    const osm = await fetchOSM(p.lat, p.lon, R);
+    let osm, ext = {hx: R, hz: R, start: [0, 0]};
+    if (p.pre) {
+      status('Loading ' + PRELOADED[p.pre].label + '…', 'busy');
+      try { const res = await fetch(PRELOADED[p.pre].file); if (!res.ok) throw 0; osm = await res.json(); }
+      catch (e) { throw new Error('Could not load the bundled map. It needs the page to be opened from a website, not from a file.'); }
+      const m = osm.meta, mLon = 111320 * Math.cos(m.lat * rad);
+      ext = {hx: m.hx, hz: m.hz, start: [(m.start.lon - m.lon) * mLon, -(m.start.lat - m.lat) * 111320]};
+      p = {...m, pre: p.pre};
+    } else {
+      status('Downloading map data…', 'busy');
+      osm = await fetchOSM(p.lat, p.lon, R);
+    }
     if (id !== loadId) return;
     status('Building the city…', 'busy');
     await nextFrame();
     const city = parse(osm, p.lat, p.lon);
     disposeWorld();
-    world = buildWorld(city, R, LEFT_HAND.has(p.cc));
+    world = buildWorld(city, ext, LEFT_HAND.has(p.cc));
     world.showTraffic(trafficOn);
-    car.placed = false; car.mesh.visible = false;
+    for (const v of vehicles) { v.placed = false; v.mesh.visible = false; }
+    car = carV;
     Object.assign(me, {hp: 100, state: 'ok', down: 0, kos: 0});
     makePeople(world);
-    scene.fog.near = R * 1.3; scene.fog.far = R * 5;
-    controls.target.set(0, 0, 0); controls.maxDistance = R * 3;
-    camera.position.set(R * 0.8, R * 0.65, R * 0.9);
+    const big = Math.max(ext.hx, ext.hz), view = Math.min(big, 1100), [sx, sz] = ext.start;
+    scene.fog.near = view * 1.3; scene.fog.far = view * 5;
+    controls.target.set(sx, 0, sz); controls.maxDistance = Math.min(big * 3, 4500);
+    camera.position.set(sx + view * 0.8, view * 0.65, sz + view * 0.9);
     controls.autoRotate = true;
     const st = world.stats;
     $('place').textContent = p.name;
     $('stats').textContent = `${st.buildings.toLocaleString()} buildings · ${st.km.toFixed(1)} km of roads · ${st.trees.toLocaleString()} trees`;
     $('tools').hidden = false;
-    $('drive').disabled = !city.roads.length;
-    $('examples').hidden = true;
-    try { history.replaceState(null, '', '#' + p.lat.toFixed(5) + ',' + p.lon.toFixed(5) + ',' + R); } catch (e) {}
+    $('drive').disabled = $('bike').disabled = !city.roads.length;
+    try { history.replaceState(null, '', '#' + (p.pre || p.lat.toFixed(5) + ',' + p.lon.toFixed(5) + ',' + R)); } catch (e) {}
     status(st.buildings + city.roads.length === 0 ? 'Nothing is mapped here yet. Try another place.' : '', 'err');
   } catch (e) {
     if (id === loadId) status(e.message || 'Something went wrong.', 'err');
@@ -995,9 +1106,10 @@ async function search(text) {
 }
 
 $('form').addEventListener('submit', e => { e.preventDefault(); search($('q').value); });
-$('examples').addEventListener('click', e => { const q = e.target.dataset?.q; if (q) { $('q').value = q; search(q); } });
+$('examples').addEventListener('click', e => { const d = e.target.dataset || {}; if (d.pre) { $('matches').innerHTML = ''; loadPlace({pre: d.pre}); } else if (d.q) { $('q').value = d.q; search(d.q); } });
 $('walk').onclick = () => setMode('walk');
-$('drive').onclick = () => setMode('drive');
+$('drive').onclick = () => { car = carV; setMode('drive'); };
+$('bike').onclick = () => { car = bikeV; setMode('drive'); };
 $('exit').onclick = () => setMode('orbit');
 function toggleNight() { nightTarget = nightTarget ? 0 : 1; $('night').setAttribute('aria-pressed', !!nightTarget); $('night').textContent = nightTarget ? 'Day' : 'Night'; }
 $('night').onclick = toggleNight;
@@ -1062,13 +1174,15 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (nightU.value !== nightTarget) { nightU.value = THREE.MathUtils.clamp(nightU.value + Math.sign(nightTarget - nightU.value) * dt * 1.4, 0, 1); applyLight(); }
   if (world) {
-    if (trafficOn) world.stepTraffic(dt, mode === 'drive' ? car : mode === 'walk' ? me : null);
+    const who = mode === 'drive' ? car : mode === 'walk' ? me : null;
+    if (trafficOn) world.stepTraffic(dt, who, who || focusPoint.set(controls.target.x, 0, controls.target.z));
     if (mode === 'drive') { for (let i = 0; i < 4; i++) stepCar(dt / 4); placeCar(dt); }
     else if (mode === 'walk') { stepMe(dt); walkCamera(); }
     else controls.update();
     if (people) stepPeople(dt);
     if (mode !== 'orbit') drawHud();
-    car.beam.intensity = mode === 'drive' ? nightU.value * 900 : 0;
+    for (const v of vehicles) v.beam.intensity = mode === 'drive' && v === car ? nightU.value * 900 : 0;
+    bikeV.rider.visible = mode === 'drive' && car === bikeV;
     // Keep the shadow map centred on what the camera is looking at.
     const focus = mode === 'drive' ? car.mesh.position : mode === 'walk' ? focusPoint.set(me.x, 0, me.z) : controls.target;
     const span = mode !== 'orbit' ? 140 : THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) * 0.9, 150, 900);
@@ -1081,16 +1195,18 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 
-// A link such as #48.85837,2.29448,700 opens straight on that place.
+// A link such as #48.85837,2.29448,700 or #300-feet-road opens straight on that place.
+// With no link, the bundled map opens (when the page is served from a website).
 {
-  const m = location.hash.match(/^#(-?[\d.]+),(-?[\d.]+)(?:,(\d+))?$/);
+  const m = location.hash.match(/^#(-?[\d.]+),(-?[\d.]+)(?:,(\d+))?$/), hosted = location.protocol !== 'file:';
+  $('pre300').hidden = !hosted;
   if (m) {
     const R = Math.min(1000, Math.max(200, +m[3] || 700));
     if ([...$('radius').options].some(o => +o.value === R)) $('radius').value = R;
     loadPlace({lat: +m[1], lon: +m[2], name: (+m[1]).toFixed(5) + ', ' + (+m[2]).toFixed(5), cc: ''}, R);
-  }
+  } else if (hosted) loadPlace({pre: PRELOADED[location.hash.slice(1)] ? location.hash.slice(1) : '300-feet-road'});
 }
-window.__app = {get world() { return world; }, get mode() { return mode; }, get people() { return people; }, car, me, keys, setMode, attack, nightU};
+window.__app = {get world() { return world; }, get mode() { return mode; }, get people() { return people; }, get car() { return car; }, vehicles, me, keys, setMode, attack, nightU};
 </script>
 </body>
 </html>
