@@ -19,6 +19,10 @@ map data comes from the public Overpass servers.
 - **Night:** the Night button or N.
 - **Share:** the address bar updates to `#lat,lon,radius`, which reopens the same place.
 
+The look is generated in the browser, with no texture or model files: facades with framed windows, shopfronts,
+curtain walls and rooftop tanks; mottled ground and worn asphalt; pavements and lane paint; moving water; a sky
+with clouds, sun, moon and stars; street lamps that light the road at night; and shaped cars and trees.
+
 Buildings are extruded from their mapped outlines, using the mapped height or
 floor count where there is one and an estimate otherwise. Landmarks therefore
 appear as plain blocks, and sparsely mapped places look sparse.
